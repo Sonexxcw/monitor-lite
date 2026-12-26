@@ -1,1 +1,736 @@
-.github/workflows/build.yml
+
+name: Build APK
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: 8.7
+
+      - name: Generate project files
+        run: |
+          mkdir -p app/src/main/java/com/monitor/lite app/src/main/res/xml
+
+          cat << 'EOF_GRADLE' > settings.gradle
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "MonitorLite"
+          include ':app'
+          EOF_GRADLE
+
+          cat << 'EOF_GRADLE' > build.gradle
+          plugins {
+              id 'com.android.application' version '8.5.0' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
+          }
+          EOF_GRADLE
+
+          cat << 'EOF_PROP' > gradle.properties
+          org.gradle.jvmargs=-Xmx1536m -XX:MaxMetaspaceSize=512m
+          android.nonTransitiveRClass=true
+          EOF_PROP
+
+          cat << 'EOF_APPGRADLE' > app/build.gradle
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+          android {
+              namespace 'com.monitor.lite'
+              compileSdk 34
+              defaultConfig {
+                  applicationId "com.monitor.lite"
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+              }
+              buildTypes {
+                  debug {
+                      minifyEnabled true
+                      shrinkResources true
+                      debuggable false
+                      proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = '17' }
+          }
+          EOF_APPGRADLE
+
+          cat << 'EOF_PROGUARD' > app/proguard-rules.pro
+          -keep class com.monitor.lite.MainActivity { *; }
+          -keep class com.monitor.lite.CaptureService { *; }
+          -keep class com.monitor.lite.BotAccessibilityService { *; }
+          -keep class com.monitor.lite.Cfg { *; }
+          -keep class com.monitor.lite.Stealth { *; }
+          -assumenosideeffects class android.util.Log {
+              public static *** d(...);
+              public static *** v(...);
+              public static *** i(...);
+          }
+          EOF_PROGUARD
+
+          cat << 'EOF_MANIFEST' > app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <application
+                  android:allowBackup="false"
+                  android:label="MonitorLite"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".CaptureService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaProjection" />
+                  <service
+                      android:name=".BotAccessibilityService"
+                      android:exported="false"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config" />
+                  </service>
+              </application>
+          </manifest>
+          EOF_MANIFEST
+
+          cat << 'EOF_XML' > app/src/main/res/xml/accessibility_config.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagDefault"
+              android:canPerformGestures="true"
+              android:canRetrieveWindowContent="false"
+              android:notificationTimeout="100" />
+          EOF_XML
+
+          cat << 'EOF_STEALTH' > app/src/main/java/com/monitor/lite/Stealth.kt
+          package com.monitor.lite
+
+          import android.content.Context
+          import android.provider.Settings
+          import java.io.File
+          import kotlin.random.Random
+
+          object Stealth {
+              private const val SESSION_MS = 45 * 60_000L
+              private const val PAUSE_MS = 10 * 60_000L
+              @Volatile private var sessionStart = 0L
+              @Volatile private var pauseUntil = 0L
+
+              fun startSession() {
+                  sessionStart = System.currentTimeMillis()
+                  pauseUntil = 0L
+              }
+
+              fun shouldPause(): Boolean {
+                  val now = System.currentTimeMillis()
+                  if (now < pauseUntil) return true
+                  if (sessionStart == 0L) sessionStart = now
+                  if (now - sessionStart > SESSION_MS) {
+                      pauseUntil = now + PAUSE_MS
+                      sessionStart = 0L
+                      return true
+                  }
+                  return false
+              }
+
+              fun shouldMistake(): Boolean = Random.nextFloat() < 0.04f
+
+              fun isRooted(): Boolean {
+                  val paths = listOf("/su/bin/su", "/system/bin/su", "/system/xbin/su", "/sbin/su", "/data/local/xbin/su", "/data/adb/magisk")
+                  for (p in paths) if (File(p).exists()) return true
+                  return false
+              }
+
+              fun status(ctx: Context): String {
+                  val sb = StringBuilder()
+                  sb.append("Root: ").append(if (isRooted()) "да (риск)" else "нет").append("\n")
+                  sb.append("Оверлей: ").append(if (Settings.canDrawOverlays(ctx)) "да" else "нет").append("\n")
+                  sb.append("Accessibility: ").append(if (BotAccessibilityService.instance != null) "да" else "нет").append("\n")
+                  sb.append("Сессия: 45 мин + пауза 10 мин\n")
+                  sb.append("Ошибки бота: 4%\n")
+                  sb.append("- CPS <= 6, не играть 24/7\n")
+                  sb.append("- Для пинга в РФ — Zapret/ускоритель, не VPN\n")
+                  return sb.toString()
+              }
+          }
+          EOF_STEALTH
+
+          cat << 'EOF_TRACKER' > app/src/main/java/com/monitor/lite/Tracker.kt
+          package com.monitor.lite
+
+          import kotlin.math.hypot
+
+          data class Track(var nx: Float, var ny: Float, var vx: Float, var vy: Float, var lastSeen: Long, var visible: Boolean)
+
+          class Tracker {
+              private val tracks = ArrayList<Track>()
+              private var lastTime = 0L
+
+              fun update(f: FrameInfo, now: Long): List<Track> {
+                  val dt = if (lastTime == 0L) 0.03f else ((now - lastTime).coerceAtLeast(16)).toFloat() / 1000f
+                  lastTime = now
+                  for (t in tracks) t.visible = false
+                  for (e in f.enemies) {
+                      val ex = (e.x + e.w / 2f) / f.w
+                      val ey = e.y / f.h
+                      var best: Track? = null
+                      var bestD = 0.18f
+                      for (t in tracks) {
+                          val d = hypot(t.nx - ex, t.ny - ey)
+                          if (d < bestD) { bestD = d; best = t }
+                      }
+                      if (best != null) {
+                          if (dt > 0.01f) {
+                              best.vx = best.vx * 0.6f + ((ex - best.nx) / dt) * 0.4f
+                              best.vy = best.vy * 0.6f + ((ey - best.ny) / dt) * 0.4f
+                          }
+                          best.nx = ex; best.ny = ey; best.lastSeen = now; best.visible = true
+                      } else tracks.add(Track(ex, ey, 0f, 0f, now, true))
+                  }
+                  val ttl = 3000L
+                  val it = tracks.iterator()
+                  while (it.hasNext()) {
+                      val t = it.next()
+                      if (!t.visible) {
+                          if (now - t.lastSeen > ttl) { it.remove(); continue }
+                          t.nx += t.vx * dt * 0.9f; t.ny += t.vy * dt * 0.9f
+                          t.vx *= 0.985f; t.vy *= 0.985f
+                      }
+                  }
+                  return tracks.toList()
+              }
+          }
+          EOF_TRACKER
+
+          cat << 'EOF_IND' > app/src/main/java/com/monitor/lite/IndicatorOverlay.kt
+          package com.monitor.lite
+
+          import android.content.Context
+          import android.graphics.*
+          import android.view.View
+
+          class IndicatorOverlay(private val ctx: Context) : View(ctx) {
+              @Volatile var frame: FrameInfo? = null
+              @Volatile var tracks: List<Track> = emptyList()
+              private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFFF2D55.toInt(); strokeWidth = 3f; style = Paint.Style.STROKE }
+              private val rangePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x55FF2D55; strokeWidth = 3f; style = Paint.Style.STROKE }
+              private val projPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFFFAA00.toInt(); strokeWidth = 3f; style = Paint.Style.STROKE }
+              private val xrayPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xAAFF00FF.toInt(); strokeWidth = 3f; style = Paint.Style.STROKE }
+
+              override fun onDraw(canvas: Canvas) {
+                  val f = frame ?: return
+                  val w = width.toFloat(); val h = height.toFloat()
+                  if (w <= 0 || h <= 0) return
+                  val cx = w / 2f; val cy = h / 2f
+                  val sx = w / f.w; val sy = h / f.h
+                  if (Cfg.getBool(ctx, "lines")) {
+                      for (e in f.enemies) {
+                          val ex = (e.x + e.w / 2f) * sx; val ey = e.y * sy
+                          canvas.drawLine(cx, cy, ex, ey, linePaint)
+                          canvas.drawCircle(ex, ey, 12f, linePaint)
+                      }
+                  }
+                  if (Cfg.getBool(ctx, "range")) canvas.drawCircle(cx, cy, h * 0.31f, rangePaint)
+                  if (Cfg.getBool(ctx, "projOutline")) {
+                      for (p in f.projectiles) canvas.drawRect(p.x * sx, p.y * sy, (p.x + p.w) * sx, (p.y + p.h) * sy, projPaint)
+                  }
+                  if (Cfg.getBool(ctx, "xray")) {
+                      val now = System.currentTimeMillis()
+                      for (t in tracks) if (!t.visible && now - t.lastSeen <= 3000) {
+                          val x = t.nx * w; val y = t.ny * h
+                          canvas.drawCircle(x, y, 16f, xrayPaint)
+                          canvas.drawLine(x - 12f, y, x + 12f, y, xrayPaint)
+                          canvas.drawLine(x, y - 12f, x, y + 12f, xrayPaint)
+                      }
+                  }
+              }
+          }
+          EOF_IND
+
+          cat << 'EOF_MAIN' > app/src/main/java/com/monitor/lite/MainActivity.kt
+          package com.monitor.lite
+
+          import android.app.Activity
+          import android.content.Context
+          import android.content.Intent
+          import android.graphics.Color
+          import android.media.projection.MediaProjectionManager
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.*
+
+          object Cfg {
+              private const val FILE = "cfg"
+              fun getBool(c: Context, k: String, def: Boolean = false) = c.getSharedPreferences(FILE, 0).getBoolean(k, def)
+              fun setBool(c: Context, k: String, v: Boolean) = c.getSharedPreferences(FILE, 0).edit().putBoolean(k, v).apply()
+          }
+
+          class MainActivity : Activity() {
+              private val REQ_CAP = 1001
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 1002)
+                  val scroll = ScrollView(this)
+                  val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(40, 40, 40, 40); setBackgroundColor(Color.BLACK) }
+                  scroll.addView(root)
+                  setContentView(scroll)
+
+                  fun title(t: String) = root.addView(TextView(this).apply { text = t; textSize = 18f; setTextColor(Color.WHITE); setPadding(0, 20, 0, 10) })
+                  fun button(t: String, action: () -> Unit) = root.addView(Button(this).apply { text = t; setOnClickListener { action() } })
+                  fun toggle(t: String, key: String) {
+                      root.addView(Switch(this).apply {
+                          text = t; textSize = 16f; setTextColor(Color.WHITE)
+                          isChecked = Cfg.getBool(this@MainActivity, key)
+                          setOnCheckedChangeListener { _, v -> Cfg.setBool(this@MainActivity, key, v) }
+                      })
+                  }
+
+                  title("1. Разрешения")
+                  button("Разрешить захват экрана (старт)") {
+                      val mgr = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                      startActivityForResult(mgr.createScreenCaptureIntent(), REQ_CAP)
+                  }
+                  button("Разрешить оверлей поверх игры") { startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))) }
+                  button("Включить Accessibility (инжект касаний)") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                  button("Остановить сервис") { stopService(Intent(this, CaptureService::class.java)) }
+
+                  title("2. Помощники")
+                  toggle("Аура (авто-огонь по врагам)", "aura")
+                  toggle("Автоуклонение", "dodge")
+                  toggle("Автоходьба (держать дистанцию)", "move")
+                  toggle("Лечиться (отход при HP < 60%)", "heal")
+                  toggle("Супер", "super")
+                  toggle("Гаджет при HP < 50%", "gadget")
+                  toggle("Humanizer (джиттер/задержка/CPS)", "human")
+
+                  title("3. Индикаторы")
+                  toggle("Линии к врагам", "lines")
+                  toggle("Круг дальности атаки", "range")
+                  toggle("Контуры снарядов", "projOutline")
+                  toggle("X-Ray (призраки пропавших)", "xray")
+
+                  title("4. АФК")
+                  toggle("АФК-фарм (авто-лобби + бой)", "afk")
+
+                  title("5. Статус")
+                  val statusView = TextView(this).apply { text = Stealth.status(this@MainActivity); setTextColor(Color.LTGRAY); textSize = 14f }
+                  root.addView(statusView)
+                  button("Обновить статус") { statusView.text = Stealth.status(this) }
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == REQ_CAP && resultCode == RESULT_OK && data != null) {
+                      val i = Intent(this, CaptureService::class.java).apply {
+                          action = CaptureService.ACTION_START
+                          putExtra(CaptureService.EXTRA_CODE, resultCode)
+                          putExtra(CaptureService.EXTRA_DATA, data)
+                      }
+                      startForegroundService(i)
+                      Toast.makeText(this, "Захват запущен", Toast.LENGTH_SHORT).show()
+                  }
+              }
+          }
+          EOF_MAIN
+
+          cat << 'EOF_BOT' > app/src/main/java/com/monitor/lite/BotService.kt
+          package com.monitor.lite
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.app.*
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.*
+          import android.hardware.display.DisplayManager
+          import android.hardware.display.VirtualDisplay
+          import android.media.ImageReader
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.os.*
+          import android.provider.Settings
+          import android.util.DisplayMetrics
+          import android.view.*
+          import android.view.accessibility.AccessibilityEvent
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import java.util.concurrent.atomic.AtomicBoolean
+          import kotlin.math.abs
+          import kotlin.math.cos
+          import kotlin.math.hypot
+          import kotlin.math.sin
+          import kotlin.random.Random
+
+          class BotAccessibilityService : AccessibilityService() {
+              companion object { @Volatile var instance: BotAccessibilityService? = null }
+              override fun onServiceConnected() { super.onServiceConnected(); instance = this }
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+              override fun onInterrupt() {}
+              override fun onDestroy() { instance = null; super.onDestroy() }
+              fun tap(x: Float, y: Float, holdMs: Long = 35) {
+                  val p = Path().apply { moveTo(x, y) }
+                  val stroke = GestureDescription.StrokeDescription(p, 0, holdMs.coerceIn(10, 200))
+                  dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+              }
+              fun swipe(points: List<Pair<Float, Float>>, durationMs: Long = 110) {
+                  if (points.isEmpty()) return
+                  val p = Path().apply {
+                      moveTo(points[0].first, points[0].second)
+                      for (i in 1 until points.size) lineTo(points[i].first, points[i].second)
+                  }
+                  val stroke = GestureDescription.StrokeDescription(p, 0, durationMs.coerceIn(20, 400))
+                  dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+              }
+          }
+
+          data class Bar(val x: Float, val y: Float, val w: Float, val h: Float)
+          data class FrameInfo(val w: Int, val h: Int, val enemies: List<Bar>, val projectiles: List<Bar>, val ownHp: Float)
+
+          class PixelAnalyzer {
+              private var prev: IntArray? = null
+              fun analyze(pixels: IntArray, w: Int, h: Int): FrameInfo {
+                  val enemies = findBars(pixels, w, h, true)
+                  val proj = findProjectiles(pixels, w, h)
+                  val hp = ownHp(pixels, w, h)
+                  prev = pixels.copyOf()
+                  return FrameInfo(w, h, enemies, proj, hp)
+              }
+              private fun findBars(px: IntArray, w: Int, h: Int, red: Boolean): List<Bar> {
+                  val maxY = (h * 0.72f).toInt()
+                  val minRun = (w * 0.03f).toInt().coerceAtLeast(3)
+                  val maxRun = (w * 0.18f).toInt().coerceAtLeast(6)
+                  val bars = ArrayList<Bar>()
+                  var cur: Bar? = null
+                  var lastRow = -10
+                  for (y in 0 until maxY) {
+                      val base = y * w
+                      var x = 0
+                      while (x < w) {
+                          val c = px[base + x]
+                          if (isTarget(c, red)) {
+                              val x0 = x
+                              var gap = 0
+                              while (x < w) {
+                                  if (isTarget(px[base + x], red)) gap = 0 else { gap++; if (gap > 2) break }
+                                  x++
+                              }
+                              val x1 = x - gap
+                              val len = x1 - x0
+                              if (len in minRun..maxRun) {
+                                  if (cur != null && y <= lastRow + 2 && x0 <= cur.x + cur.w + 4 && x1 >= cur.x - 4) {
+                                      val nx = minOf(cur.x, x0.toFloat())
+                                      val nr = maxOf(cur.x + cur.w, x1.toFloat())
+                                      cur = Bar(nx, cur.y, nr - nx, y - cur.y + 1f)
+                                      lastRow = y
+                                  } else {
+                                      cur?.let { if (it.h <= h * 0.06f) bars.add(it) }
+                                      cur = Bar(x0.toFloat(), y.toFloat(), len.toFloat(), 1f)
+                                      lastRow = y
+                                  }
+                              }
+                          } else x++
+                      }
+                  }
+                  cur?.let { if (it.h <= h * 0.06f) bars.add(it) }
+                  return bars.sortedBy { hypot(it.x + it.w / 2f - w / 2f, it.y - h / 2f) }
+              }
+              private fun isTarget(c: Int, red: Boolean): Boolean {
+                  val r = (c shr 16) and 0xFF; val g = (c shr 8) and 0xFF; val b = c and 0xFF
+                  return if (red) r > 145 && g < 95 && b < 95 && r - g > 65 && r - b > 65 else b > 135 && r < 95 && g < 130 && b - r > 50
+              }
+              private fun findProjectiles(px: IntArray, w: Int, h: Int): List<Bar> {
+                  val p = prev ?: return emptyList()
+                  if (p.size != px.size) return emptyList()
+                  val res = ArrayList<Bar>()
+                  val maxY = (h * 0.75f).toInt(); val minY = (h * 0.10f).toInt()
+                  val cols = 10; val rows = 16; val cw = w / cols; val ch = h / rows
+                  val counts = IntArray(cols * rows)
+                  var y = minY
+                  while (y < maxY) {
+                      val base = y * w; var x = 2
+                      while (x < w - 2) {
+                          val c1 = px[base + x]; val c2 = p[base + x]
+                          val diff = abs(((c1 shr 16) and 0xFF) - ((c2 shr 16) and 0xFF)) + abs(((c1 shr 8) and 0xFF) - ((c2 shr 8) and 0xFF)) + abs((c1 and 0xFF) - (c2 and 0xFF))
+                          if (diff > 110) counts[(y / ch).coerceIn(0, rows - 1) * cols + (x / cw).coerceIn(0, cols - 1)]++
+                          x += 2
+                      }
+                      y += 2
+                  }
+                  for (cy in 0 until rows) for (cx in 0 until cols) if (counts[cy * cols + cx] in 4..120)
+                      res.add(Bar(cx * cw + cw / 2f, cy * ch + ch / 2f, cw.toFloat(), ch.toFloat()))
+                  return res.sortedBy { hypot(it.x - w / 2f, it.y - h / 2f) }
+              }
+              private fun ownHp(px: IntArray, w: Int, h: Int): Float {
+                  val x0 = (w * 0.34f).toInt(); val x1 = (w * 0.66f).toInt()
+                  val y0 = (h * 0.28f).toInt(); val y1 = (h * 0.48f).toInt()
+                  var green = 0; var red = 0
+                  for (y in y0 until y1) {
+                      val base = y * w
+                      for (x in x0 until x1) {
+                          val c = px[base + x]
+                          val r = (c shr 16) and 0xFF; val g = (c shr 8) and 0xFF; val b = c and 0xFF
+                          if (g > 115 && g > r + 25 && g > b + 20) green++
+                          else if (r > 135 && r > g + 55 && r > b + 55) red++
+                      }
+                  }
+                  val total = green + red
+                  return if (total < 15) 1f else green.toFloat() / total
+              }
+          }
+
+          class CaptureService : Service() {
+              companion object {
+                  const val ACTION_START = "start"; const val EXTRA_CODE = "code"; const val EXTRA_DATA = "data"
+                  private const val CH = "monitor_fg"; private const val NID = 101
+              }
+              private var projection: MediaProjection? = null
+              private var vd: VirtualDisplay? = null
+              private var reader: ImageReader? = null
+              private var thread: HandlerThread? = null
+              private var bg: Handler? = null
+              private var botThread: Thread? = null
+              @Volatile private var running = true
+              @Volatile private var latest: FrameInfo? = null
+              @Volatile private var fullW = 1080; @Volatile private var fullH = 2400
+              private var scanW = 240; private var scanH = 520
+              private var pixels = IntArray(0); private var bmp: Bitmap? = null
+              private val analyzer = PixelAnalyzer(); private val tracker = Tracker()
+              private var overlay: View? = null; private var indicator: IndicatorOverlay? = null; private var wm: WindowManager? = null
+              private val busy = AtomicBoolean(false)
+              private var lastTap = 0L; private var lastSuper = 0L; private var lastGadget = 0L; private var lastStick = 0L; private var lastLobbyTap = 0L; private var nextThink = 0L
+              private val tapTimes = ArrayDeque<Long>()
+
+              override fun onBind(intent: Intent?) = null
+              override fun onCreate() {
+                  super.onCreate()
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  val dm = DisplayMetrics(); @Suppress("DEPRECATION") wm?.defaultDisplay?.getRealMetrics(dm)
+                  fullW = dm.widthPixels; fullH = dm.heightPixels
+                  val scale = 460f / maxOf(fullW, fullH)
+                  scanW = (fullW * scale).toInt().coerceAtLeast(120); scanH = (fullH * scale).toInt().coerceAtLeast(120)
+                  pixels = IntArray(scanW * scanH)
+              }
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  val ch = if (Build.VERSION.SDK_INT >= 26) {
+                      (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(NotificationChannel(CH, "Monitor", NotificationManager.IMPORTANCE_LOW)); CH
+                  } else ""
+                  val notif = Notification.Builder(this, ch).setContentTitle("MonitorLite работает").setSmallIcon(android.R.drawable.ic_menu_view)
+                      .setContentIntent(PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)).build()
+                  if (Build.VERSION.SDK_INT >= 29) startForeground(NID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION) else startForeground(NID, notif)
+                  if (intent?.action == ACTION_START && projection == null) {
+                      val code = intent.getIntExtra(EXTRA_CODE, 0)
+                      val data = intent.getParcelableExtra<Intent>(EXTRA_DATA) ?: return START_NOT_STICKY
+                      Stealth.startSession(); startProjection(code, data); addIndicator(); addFloatingPanel(); startBotLoop()
+                  }
+                  return START_STICKY
+              }
+              private fun startProjection(code: Int, data: Intent) {
+                  val mgr = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                  val mp = mgr.getMediaProjection(code, data) ?: return
+                  projection = mp
+                  mp.registerCallback(object : MediaProjection.Callback() { override fun onStop() { running = false; stopSelf() } }, Handler(Looper.getMainLooper()))
+                  thread = HandlerThread("cap").apply { start() }; bg = Handler(thread!!.looper)
+                  reader = ImageReader.newInstance(scanW, scanH, PixelFormat.RGBA_8888, 2)
+                  reader!!.setOnImageAvailableListener({ r ->
+                      if (busy.get()) { r.acquireLatestImage()?.close(); return@setOnImageAvailableListener }
+                      val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
+                      busy.set(true)
+                      bg?.post {
+                          try {
+                              val plane = img.planes[0]; val rowStride = plane.rowStride; val pixelStride = plane.pixelStride
+                              val rowPadding = rowStride - pixelStride * scanW; val paddedW = scanW + rowPadding / pixelStride
+                              val b = bmp ?: Bitmap.createBitmap(paddedW, scanH, Bitmap.Config.ARGB_8888).also { bmp = it }
+                              plane.buffer.rewind()
+                              if (b.width != paddedW) { b.recycle(); bmp = Bitmap.createBitmap(paddedW, scanH, Bitmap.Config.ARGB_8888) }
+                              bmp!!.copyPixelsFromBuffer(plane.buffer)
+                              bmp!!.getPixels(pixels, 0, scanW, 0, 0, scanW, scanH)
+                              val f = analyzer.analyze(pixels, scanW, scanH); latest = f
+                              indicator?.frame = f; indicator?.tracks = tracker.update(f, System.currentTimeMillis()); indicator?.postInvalidate()
+                          } catch (_: Throwable) {} finally { img.close(); busy.set(false) }
+                      }
+                  }, bg)
+                  val dm = DisplayMetrics(); @Suppress("DEPRECATION") wm?.defaultDisplay?.getRealMetrics(dm)
+                  vd = mp.createVirtualDisplay("monitor", scanW, scanH, dm.densityDpi, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader!!.surface, null, bg)
+                  running = true
+              }
+              private fun startBotLoop() {
+                  if (botThread?.isAlive == true) return
+                  botThread = Thread({ while (running) { try { if (System.currentTimeMillis() >= nextThink) step() } catch (_: Throwable) {}; Thread.sleep(35) } }, "bot").apply { start() }
+              }
+              private fun human() = Cfg.getBool(this, "human", true)
+              private fun reactionDelay(): Long = if (human()) Random.nextLong(130, 270) else 0L
+              private fun allowTap(): Boolean {
+                  if (!human()) return true
+                  val now = System.currentTimeMillis(); tapTimes.addLast(now)
+                  while (tapTimes.isNotEmpty() && now - tapTimes.first() > 1000) tapTimes.removeFirst()
+                  return tapTimes.size <= 6
+              }
+              private fun jitter(x: Float, y: Float): Pair<Float, Float> {
+                  if (!human()) return x to y
+                  val r = Random.nextFloat() * 9f + 2f; val a = Random.nextFloat() * 6.283f
+                  return (x + cos(a) * r) to (y + sin(a) * r)
+              }
+              private fun step() {
+                  val f = latest ?: return; val svc = BotAccessibilityService.instance ?: return
+                  val now = System.currentTimeMillis()
+                  if (Stealth.shouldPause()) { nextThink = now + 1000; return }
+                  val cx = scanW / 2f; val cy = scanH / 2f; val attackRadius = scanH * 0.31f
+                  val nearest = f.enemies.minByOrNull { hypot(it.x + it.w / 2f - cx, it.y - cy) }
+                  val nx = nearest?.let { it.x + it.w / 2f } ?: 0f; val ny = nearest?.y ?: 0f
+                  val nd = if (nearest != null) hypot(nx - cx, ny - cy) else Float.MAX_VALUE
+                  val aura = Cfg.getBool(this, "aura"); val dodge = Cfg.getBool(this, "dodge")
+                  val move = Cfg.getBool(this, "move"); val heal = Cfg.getBool(this, "heal")
+                  val superOn = Cfg.getBool(this, "super"); val gadgetOn = Cfg.getBool(this, "gadget"); val afk = Cfg.getBool(this, "afk")
+
+                  if (afk && f.enemies.isEmpty()) {
+                      if (now - lastLobbyTap > 2500) { lastLobbyTap = now; svc.tap(fullW * 0.50f, fullH * 0.82f, 45) }
+                      nextThink = now + 100; return
+                  }
+                  if (heal && f.ownHp < 0.6f && nearest != null) { dragStick(svc, cx - nx, cy - ny, 90); nextThink = now + 110; return }
+                  if (dodge && f.projectiles.isNotEmpty()) {
+                      val threat = f.projectiles.firstOrNull { hypot(it.x - cx, it.y - cy) < scanH * 0.32f }
+                      if (threat != null) {
+                          val dx = cx - threat.x; val dy = cy - threat.y; val px = -dy; val py = dx
+                          val sign = if (px * (cx - threat.x) + py * (cy - threat.y) >= 0) 1f else -1f
+                          dragStick(svc, px * sign, py * sign, 90); nextThink = now + 110; return
+                      }
+                  }
+                  if (move && nearest != null) {
+                      val desired = attackRadius * 0.72f
+                      if (nd > desired * 1.25f || nd < desired * 0.55f) {
+                          dragStick(svc, if (nd > desired) nx - cx else cx - nx, if (nd > desired) ny - cy else cy - ny, 100)
+                      }
+                  }
+                  if (aura && nearest != null && nd <= attackRadius) {
+                      if (now - lastTap > 100 && allowTap()) {
+                          if (Stealth.shouldMistake()) { lastTap = now; nextThink = now + 250; return }
+                          lastTap = now
+                          val (ax, ay) = jitter(fullW * 0.86f, fullH * 0.81f)
+                          svc.tap(ax, ay, if (human()) Random.nextLong(25, 65) else 25)
+                          nextThink = now + reactionDelay()
+                      }
+                      if (superOn && nd < scanH * 0.23f && now - lastSuper > 800) {
+                          lastSuper = now; svc.tap(fullW * 0.72f, fullH * 0.77f, 35); nextThink = now + reactionDelay()
+                      }
+                  }
+                  if (gadgetOn && f.ownHp < 0.5f && now - lastGadget > 5000) { lastGadget = now; svc.tap(fullW * 0.60f, fullH * 0.86f, 35) }
+                  if (afk) {
+                      if (now - lastStick > 750) { lastStick = now; val t = now / 700.0; dragStick(svc, cos(t).toFloat(), sin(t).toFloat(), 280) }
+                      if (now - lastTap > 420) { lastTap = now; svc.tap(fullW * 0.86f, fullH * 0.81f, 35) }
+                      nextThink = now + 60
+                  } else nextThink = now + 45
+              }
+              private fun dragStick(svc: BotAccessibilityService, dx: Float, dy: Float, dur: Long) {
+                  val len = hypot(dx, dy); if (len < 0.001f) return
+                  val sx = fullW * 0.14f; val sy = fullH * 0.78f; val r = minOf(fullW, fullH) * 0.085f
+                  val ex = sx + dx / len * r; val ey = sy + dy / len * r
+                  val pts = ArrayList<Pair<Float, Float>>(); val steps = if (human()) 6 else 1
+                  for (i in 1..steps) { val t = i / steps.toFloat(); pts.add((sx + (ex - sx) * t) to (sy + (ey - sy) * t)) }
+                  svc.swipe(pts, dur)
+              }
+              private fun addIndicator() {
+                  if (!Settings.canDrawOverlays(this)) return
+                  val v = IndicatorOverlay(this)
+                  val lp = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                      PixelFormat.TRANSLUCENT
+                  ).apply { gravity = Gravity.TOP or Gravity.START }
+                  wm?.addView(v, lp); indicator = v
+              }
+              private fun addFloatingPanel() {
+                  if (!Settings.canDrawOverlays(this)) return
+                  val ctx = this
+                  val panel = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL; setBackgroundColor(0xBB151515.toInt()); setPadding(14, 8, 14, 8) }
+                  fun mkBtn(text: String, key: String?, onClick: () -> Unit) {
+                      panel.addView(Button(ctx).apply {
+                          this.text = text; textSize = 12f; setTextColor(Color.WHITE)
+                          setBackgroundColor(if (key != null && Cfg.getBool(ctx, key)) 0xFF9E1B5E.toInt() else 0xFF444444.toInt())
+                          setOnClickListener { onClick() }; setPadding(16, 6, 16, 6)
+                      })
+                  }
+                  for ((label, key) in listOf("A" to "aura", "D" to "dodge", "H" to "heal", "M" to "move", "AFK" to "afk"))
+                      mkBtn(label, key) { Cfg.setBool(ctx, key, !Cfg.getBool(ctx, key)); updateOverlay() }
+                  mkBtn("X", null) { stopSelf() }
+                  val lp = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN, PixelFormat.TRANSLUCENT
+                  ).apply { gravity = Gravity.TOP or Gravity.START; x = 20; y = 120 }
+                  panel.setOnTouchListener(object : View.OnTouchListener {
+                      var dx = 0f; var dy = 0f
+                      override fun onTouch(v: View, e: MotionEvent): Boolean {
+                          when (e.action) {
+                              MotionEvent.ACTION_DOWN -> { dx = e.rawX - lp.x; dy = e.rawY - lp.y; return true }
+                              MotionEvent.ACTION_MOVE -> { lp.x = (e.rawX - dx).toInt(); lp.y = (e.rawY - dy).toInt(); wm?.updateViewLayout(v, lp); return true }
+                          }
+                          return false
+                      }
+                  })
+                  wm?.addView(panel, lp); overlay = panel; updateOverlay()
+              }
+              private fun updateOverlay() {
+                  val p = overlay as? LinearLayout ?: return
+                  val keys = listOf("aura", "dodge", "heal", "move", "afk")
+                  for (i in keys.indices) (p.getChildAt(i) as? Button)?.setBackgroundColor(if (Cfg.getBool(this, keys[i])) 0xFF9E1B5E.toInt() else 0xFF444444.toInt())
+              }
+              override fun onDestroy() {
+                  super.onDestroy(); running = false
+                  try { overlay?.let { wm?.removeView(it) } } catch (_: Throwable) {}
+                  try { indicator?.let { wm?.removeView(it) } } catch (_: Throwable) {}
+                  vd?.release(); reader?.close(); projection?.stop(); thread?.quitSafely()
+              }
+          }
+          EOF_BOT
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: MonitorLite-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
